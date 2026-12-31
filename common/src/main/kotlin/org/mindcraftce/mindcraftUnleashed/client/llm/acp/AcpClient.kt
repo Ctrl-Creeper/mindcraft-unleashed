@@ -37,6 +37,7 @@ import java.nio.file.Path
 import java.nio.file.Paths
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.concurrent.thread
 
 // LlmClient over a local acp subprocess, reuses a session while history only grows and sends tools inline or over mcp
 class AcpClient(
@@ -79,7 +80,23 @@ class AcpClient(
         ))
     }
 
-    fun release() = AcpConnections.release(connection)
+    // stops the agent process, also for other clients of the same command and lane
+    fun release() {
+        val open = synchronized(conversations) { conversations.values.toList().also { conversations.clear() } }
+        aside { open.forEach(::close) }
+        AcpConnections.release(connection)
+    }
+
+    @Volatile private var retired = false
+
+    // for a client nobody will use again: the process may be shared, so only its own sessions are closed
+    fun retire() {
+        retired = true
+        aside { closeIdle(keep = 0) }
+    }
+
+    // a write hangs when the agent stopped reading, don't let the caller hang with it
+    private fun aside(block: () -> Unit) = thread(isDaemon = true, name = "acp-close") { block() }.join(CLOSE_WAIT_MS)
 
     private class Conversation(
         val sessionId: String,
@@ -108,7 +125,11 @@ class AcpClient(
         }
         val key = messages.firstOrNull()?.let(::fingerprint) ?: 0
         val lock = conversationLocks.computeIfAbsent(key) { Mutex() }
-        return lock.withLock { turn(key, messages, tools, onToken) }
+        try {
+            return lock.withLock { turn(key, messages, tools, onToken) }
+        } finally {
+            closeIdle(keep = if (retired || !config.acpReuseSession) 0 else MAX_CONVERSATIONS)
+        }
     }
 
     private suspend fun turn(key: Int, messages: List<ChatMessage>, tools: List<ToolSchema>?, onToken: ((String) -> Unit)?): LlmResponse {
@@ -265,6 +286,8 @@ class AcpClient(
                 logger.warn("$tag: acpExposeTools=true but the MCP bridge is not attached (api.enabled=false or agent not started); the agent gets no tools")
             }
         } else null
+        val generation = connection.generation
+        var sessionId: String? = null
         val conv = try {
             val created = newSession(buildJsonObject {
                 put("cwd", workspaceDir().toString())
@@ -285,23 +308,43 @@ class AcpClient(
                 }
             })
             val sid = created.str("sessionId") ?: error("agent returned no sessionId")
+            sessionId = sid
             applySessionSettings(sid, created)
             currentCoroutineContext().ensureActive()
-            Conversation(sid, prints, toolNames, window, connection.generation, null)
+            Conversation(sid, prints, toolNames, window, generation, null)
         } catch (e: Throwable) {
             window?.let(McpToolBridge::closeWindow)
+            sessionId?.let { closeSession(it, generation) }
             throw e
         }
-        synchronized(conversations) {
-            conversations[key] = conv
-            while (conversations.size > MAX_CONVERSATIONS) conversations.remove(conversations.keys.first())?.window?.let(McpToolBridge::closeWindow)
-        }
+        synchronized(conversations) { conversations[key] = conv }
+        closeIdle(keep = MAX_CONVERSATIONS)
         if (!config.acpReuseSession) conv.sent = emptyList()
         return conv to null
     }
 
     private fun drop(key: Int) {
-        synchronized(conversations) { conversations.remove(key) }?.window?.let(McpToolBridge::closeWindow)
+        synchronized(conversations) { conversations.remove(key) }?.let(::close)
+    }
+
+    // oldest first; a locked conversation is in the middle of a turn, closing its session would kill that turn
+    private fun closeIdle(keep: Int) {
+        val idle = synchronized(conversations) {
+            conversations.keys.filter { conversationLocks[it]?.isLocked != true }
+                .take((conversations.size - keep).coerceAtLeast(0))
+                .mapNotNull(conversations::remove)
+        }
+        idle.forEach(::close)
+    }
+
+    private fun close(conv: Conversation) {
+        conv.window?.let(McpToolBridge::closeWindow)
+        closeSession(conv.sessionId, conv.generation)
+    }
+
+    // sessions of an earlier process died with it
+    private fun closeSession(id: String, generation: Long) {
+        if (generation == connection.generation) connection.closeSession(id)
     }
 
     private fun fingerprint(m: ChatMessage): Int =
@@ -561,6 +604,7 @@ class AcpClient(
         .getOrElse { Paths.get(System.getProperty("user.dir"), "mindcraft-acp-workspace") }
 
     companion object {
+        private const val CLOSE_WAIT_MS = 1_000L
         private const val WATCH_MS = 500L
         private const val MAX_CONVERSATIONS = 4
         private const val STALE_TOOL_MS = 600_000L

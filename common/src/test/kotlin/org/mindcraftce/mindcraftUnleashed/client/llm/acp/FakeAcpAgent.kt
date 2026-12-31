@@ -9,6 +9,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import java.io.File
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -112,6 +113,12 @@ object FakeAcpAgent {
         var clientFs = false
         var sessionCwd = "."
         val jailAnswers = sortedMapOf<Int, String>()
+        val closed = mutableListOf<String>()
+        val closeLog = args.getOrNull(1)?.takeIf { mode == "close" }?.let(::File)
+        // keeps reading stdin for a moment after SIGTERM so a close sent right before it is still logged
+        if (closeLog != null) Runtime.getRuntime().addShutdownHook(Thread { Thread.sleep(500) })
+        val child = if (mode == "tree") ProcessBuilder("sh", "-c", "trap '' TERM; echo ready; while :; do sleep 1; done").start()
+            .also { it.inputStream.bufferedReader().readLine() } else null
         fun select(id: String, category: String, current: String, vararg values: String) = buildJsonObject {
             put("id", id)
             put("name", id)
@@ -213,6 +220,7 @@ object FakeAcpAgent {
                 "session/new" -> {
                     sessions++
                     val sid = "sess_fake_$sessions"
+                    if (mode == "late" && sessions == 2) Thread.sleep(1500)
                     sessionCwd = params?.get("cwd")?.jsonPrimitive?.content ?: "."
                     sessionMcpServers[sid] = params?.get("mcpServers")
                     if (mode == "auth" && !authed) send(buildJsonObject {
@@ -364,6 +372,19 @@ object FakeAcpAgent {
                             update(sid, textChunk("agent_message_chunk", "sessions=$sessions;pid=${ProcessHandle.current().pid()};seen=$seen"))
                             result(id!!, buildJsonObject { put("stopReason", "end_turn") })
                         }
+                        "close", "noclose", "late" -> if ("HANG" !in text) {
+                            update(sid, textChunk("agent_message_chunk", "session=$sid;closed=${closed.joinToString(",")}"))
+                            result(id!!, buildJsonObject { put("stopReason", "end_turn") })
+                        }
+                        "stuck" -> {
+                            update(sid, textChunk("agent_message_chunk", "${ProcessHandle.current().pid()}"))
+                            result(id!!, buildJsonObject { put("stopReason", "end_turn") })
+                            if ("STOP" in text) Thread.sleep(60_000)
+                        }
+                        "tree" -> {
+                            update(sid, textChunk("agent_message_chunk", "${ProcessHandle.current().pid()},${child!!.pid()}"))
+                            result(id!!, buildJsonObject { put("stopReason", "end_turn") })
+                        }
                         "slow" -> {
                             for (i in 1..7) {
                                 Thread.sleep(1000)
@@ -394,6 +415,20 @@ object FakeAcpAgent {
                             result(id!!, buildJsonObject { put("stopReason", "end_turn") })
                         }
                     }
+                }
+
+                "session/close" -> {
+                    val sid = params!!["sessionId"]!!.jsonPrimitive.content
+                    closed += sid
+                    closeLog?.appendText("$sid\n")
+                    if (mode == "noclose") send(buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id!!)
+                        put("error", buildJsonObject {
+                            put("code", -32601)
+                            put("message", "Method not found")
+                        })
+                    }) else result(id!!, buildJsonObject { put("sessionId", sid) })
                 }
 
                 "session/cancel" -> pendingPromptId?.let {

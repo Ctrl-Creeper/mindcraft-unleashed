@@ -1,6 +1,8 @@
 package org.mindcraftce.mindcraftUnleashed.client.llm.acp
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
@@ -28,6 +30,7 @@ import java.nio.file.Path
 import java.nio.file.Paths
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.concurrent.thread
 
 class AcpRequestException(val code: Int, message: String, val data: JsonElement?) :
     RuntimeException(message)
@@ -80,9 +83,13 @@ class AcpConnection private constructor(private val spec: Spec) {
         sessionListeners.remove(sessionId)
     }
 
+    // set for good by close(), so a turn still queued can't start a process nobody tracks
+    @Volatile private var closed = false
+
     suspend fun ensureStarted(timeoutMs: Long) {
         if (process?.isAlive == true) return
         startLock.withLock {
+            check(!closed) { "ACP connection closed" }
             if (process?.isAlive == true) return
             start(timeoutMs)
         }
@@ -107,6 +114,11 @@ class AcpConnection private constructor(private val spec: Spec) {
         }
         process = proc
         writer = proc.outputStream.bufferedWriter()
+        if (closed) {
+            close()
+            stopTree(proc)
+            error("ACP connection closed")
+        }
 
         Thread({ readLoop(proc) }, "acp-reader-${spec.command.first()}").apply {
             isDaemon = true
@@ -140,10 +152,12 @@ class AcpConnection private constructor(private val spec: Spec) {
         logger.info("ACP agent ready: $name ${result.obj("agentInfo")?.str("version") ?: ""} (${spec.lane}, protocolVersion=${result["protocolVersion"]})")
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     suspend fun request(method: String, params: JsonObject): JsonElement {
         val id = nextId.getAndIncrement()
         val deferred = CompletableDeferred<JsonElement>()
         pending[id] = deferred
+        var abandoned = false
         try {
             send {
                 put("id", id)
@@ -151,9 +165,33 @@ class AcpConnection private constructor(private val spec: Spec) {
                 put("params", params)
             }
             return deferred.await()
+        } catch (e: CancellationException) {
+            deferred.cancel()
+            if (method == "session/new") {
+                // the agent still creates the session: stay pending so dispatch can close it, or close it here if the answer just came
+                if (deferred.isCancelled) abandoned = true else closeAbandoned(deferred.getCompleted())
+            }
+            throw e
         } finally {
-            pending.remove(id)
+            if (!abandoned) pending.remove(id)
         }
+    }
+
+    // without this the agent keeps a session (for claude-agent-acp a whole claude process) until it exits.
+    // the answer is not awaited: an agent without session/close replies -32601, which dispatch ignores
+    fun closeSession(sessionId: String) {
+        runCatching {
+            send {
+                put("id", nextId.getAndIncrement())
+                put("method", "session/close")
+                putJsonObject("params") { put("sessionId", sessionId) }
+            }
+        }.onFailure { logger.debug("ACP: session/close for $sessionId not sent: ${it.message}") }
+    }
+
+    // a session/new answered after its caller gave up leaves a session nobody owns
+    private fun closeAbandoned(result: JsonElement?) {
+        (result as? JsonObject)?.str("sessionId")?.let(::closeSession)
     }
 
     fun notify(method: String, params: JsonObject) = send {
@@ -215,7 +253,8 @@ class AcpConnection private constructor(private val spec: Spec) {
                     deferred.completeExceptionally(
                         AcpRequestException(error.int("code") ?: 0, error.str("message") ?: "unknown ACP error", error["data"]))
                 } else {
-                    deferred.complete(message["result"] ?: JsonNull)
+                    val result = message["result"] ?: JsonNull
+                    if (!deferred.complete(result)) closeAbandoned(result)
                 }
             }
             method != null && id != null -> handleAgentRequest(id, method, message.obj("params"))
@@ -333,18 +372,42 @@ class AcpConnection private constructor(private val spec: Spec) {
     }
 
     fun close() {
+        closed = true
         failAllPending("ACP connection closed")
-        runCatching { writer?.close() }
-        process?.let { proc ->
-            val descendants = runCatching { proc.toHandle().descendants().toList().reversed() }.getOrDefault(emptyList())
-            descendants.forEach { runCatching { it.destroy() } }
-            runCatching { proc.destroy() }
-        }
+        val proc = process
+        val stdin = writer
         process = null
         writer = null
+        proc?.let(::stopTree)
+        // last, closing flushes and would hang on an agent that stopped reading
+        runCatching { stdin?.close() }
+    }
+
+    // agents start their own children (claude, mcp servers) that can outlive them
+    private fun stopTree(proc: Process) {
+        val root = proc.toHandle()
+        // listed before anything stops, orphans are no longer descendants
+        val tree = linkedSetOf<ProcessHandle>()
+        fun below() = (tree.filter { it.isAlive } + root).flatMap { h -> runCatching { h.descendants().toList() }.getOrDefault(emptyList()) }
+        val deadline = System.nanoTime() + STOP_GRACE_MS * 1_000_000
+        do {
+            // again each round, children can start more on their way out. Signalled through the handle, Process.destroy() also closes stdin
+            (below().reversed() + root).filter(tree::add).forEach { runCatching { it.destroy() } }
+            // an interrupted caller skips the wait, not the kill
+            val interrupted = try {
+                Thread.sleep(50)
+                false
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                true
+            }
+        } while (!interrupted && tree.any { it.isAlive } && System.nanoTime() < deadline)
+        (below() + tree).forEach { runCatching { it.destroyForcibly() } }
     }
 
     companion object {
+        private const val STOP_GRACE_MS = 2_000L
+
         internal fun create(spec: Spec) = AcpConnection(spec)
     }
 }
@@ -358,7 +421,8 @@ object AcpConnections {
     init {
         Runtime.getRuntime().addShutdownHook(Thread({
             shuttingDown = true
-            connections.values.forEach { it.close() }
+            // at once, each may wait for its processes to stop
+            connections.values.map { thread { it.close() } }.forEach { it.join() }
         }, "acp-shutdown"))
     }
 

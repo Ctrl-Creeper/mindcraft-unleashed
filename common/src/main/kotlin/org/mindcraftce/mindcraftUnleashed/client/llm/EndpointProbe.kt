@@ -6,6 +6,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import org.mindcraftce.mindcraftUnleashed.client.llm.acp.AcpClient
 import org.mindcraftce.mindcraftUnleashed.core.config.LlmConfig
 import org.mindcraftce.mindcraftUnleashed.core.llm.model.ChatMessage
 import org.mindcraftce.mindcraftUnleashed.core.llm.BudgetedLlmClient
@@ -40,8 +41,9 @@ object EndpointProbe {
         )
         val started = System.nanoTime()
         fun elapsed() = (System.nanoTime() - started) / 1_000_000
+        val base = create(probe)
         return try {
-            val client = CallerTaggedLlmClient(BudgetedLlmClient(create(probe), meter), LlmCaller("probe"))
+            val client = CallerTaggedLlmClient(BudgetedLlmClient(base, meter), LlmCaller("probe"))
             val response = withTimeout((TIMEOUT_SECONDS + 5) * 1000L) {
                 client.chatCompletion(listOf(ChatMessage("user", "Reply with the single word OK.")), maxTokens = MAX_TOKENS)
             }
@@ -66,6 +68,8 @@ object EndpointProbe {
             throw e
         } catch (e: Exception) {
             failed(e.message ?: e.toString(), elapsed())
+        } finally {
+            (base as? AcpClient)?.retire()
         }
     }
 
