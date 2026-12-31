@@ -613,10 +613,12 @@ class Agent(
             researchMailTicks = 0
             scope.launch { research.deliver() }
         }
-        selfPrompter.tick()
+        // no nudges or check-ins on the disconnect screen, the bot can't act on them
+        val inWorld = client.player != null
+        if (inWorld) selfPrompter.tick()
         vision.tick()
         training.tick()
-        if (config.behavior.brainEnabled) brain.tick()
+        if (inWorld && config.behavior.brainEnabled) brain.tick()
 
         if (++pulseTickCounter >= 10) {
             pulseTickCounter = 0

@@ -28,6 +28,7 @@ class History(
     private val summarizing = AtomicBoolean(false)
 
     private companion object {
+        const val HARD_CAP_WINDOWS = 4
         const val FULL_RESULTS = 6
         const val TRIMMED_LINES = 2
         const val TRIMMED_CHARS = 240
@@ -152,7 +153,7 @@ class History(
     }
 
     suspend fun foldIfNeeded(midTurn: Boolean = false) {
-        val limit = windowSize() * if (midTurn) 4 else 2
+        val limit = windowSize() * if (midTurn) HARD_CAP_WINDOWS else 2
         val over = synchronized(lock) { messages.size > limit }
         if (!over || !summarizing.compareAndSet(false, true)) return
         try { summarizeOldMessages() } finally { summarizing.set(false) }
@@ -187,27 +188,30 @@ class History(
             appendLine("New messages:")
             append(old.joinToString("\n") { "${it.role}: ${it.content ?: "[tool call]"}" })
         }
-        try {
+        val folded = try {
             val response = summarizer().chatCompletion(
                 listOf(ChatMessage("user", prompt)),
                 maxTokens = 500
             )
             if (response.finishReason == BudgetedLlmClient.PAUSED) return
             events.emit("llm_summary", (response.usage ?: Usage()).eventFields())
-            if (response.isError) return
-            val folded = response.content?.trim()?.takeIf { it.isNotBlank() } ?: return
-            synchronized(lock) {
-                if (generation != startGeneration) return
-                summary = folded
-                repeat(minOf(cutoff, messages.size)) { messages.removeFirst() }
-                // some providers reject a leading tool result without its call
-                while (messages.isNotEmpty() && messages.first().role == "tool") messages.removeFirst()
-                trimOldToolResults()
-            }
+            response.content?.trim()?.takeIf { it.isNotBlank() && !response.isError }
+                .also { if (it == null) logger.warn("History summarization failed: {}", response.content?.ifBlank { null } ?: "empty reply") }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             logger.warn("History summarization failed: {}", e.message)
+            null
+        }
+        synchronized(lock) {
+            if (generation != startGeneration) return
+            if (folded != null) summary = folded
+            // a later fold can still save them, but past this the history outgrows the model's context
+            else if (messages.size <= windowSize() * HARD_CAP_WINDOWS) return
+            repeat(minOf(cutoff, messages.size)) { messages.removeFirst() }
+            // some providers reject a leading tool result without its call
+            while (messages.isNotEmpty() && messages.first().role == "tool") messages.removeFirst()
+            trimOldToolResults()
         }
     }
 }

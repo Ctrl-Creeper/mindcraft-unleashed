@@ -5,6 +5,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.mindcraftce.mindcraftUnleashed.core.llm.BudgetedLlmClient
 import org.mindcraftce.mindcraftUnleashed.core.llm.LlmClient
 import org.mindcraftce.mindcraftUnleashed.core.llm.model.ChatMessage
 import org.mindcraftce.mindcraftUnleashed.core.llm.model.FunctionCall
@@ -142,5 +143,37 @@ class HistoryTest {
         h.addAssistantReply("plan", listOf(call("a"), call("b")))
         h.addToolResult("mine", "ok1", "a")
         assertTrue(h.getMessages().isEmpty())
+    }
+
+    private fun failing(response: () -> LlmResponse) = object : LlmClient {
+        override val providerName = "summary"
+        override suspend fun chatCompletion(
+            messages: List<ChatMessage>, tools: List<ToolSchema>?, temperature: Double?,
+            maxTokens: Int?, onToken: ((String) -> Unit)?
+        ) = response()
+    }
+
+    @Test
+    fun aFailedSummaryShortensTheHistoryOnlyPastTheHardCap() {
+        for (response in listOf({ LlmResponse.error("503") }, { LlmResponse(" ", null, "stop", null) }, { error("no connection") })) {
+            val h = History({ 2 }, AgentEvents()) { failing(response) }
+            h.restoreSummary("earlier")
+            repeat(8) { h.addUserMessage("SYSTEM", "note $it") }
+            runBlocking { h.foldIfNeeded() }
+            assertEquals(8, h.getMessages().count { "note" in it.content.orEmpty() })
+            h.addUserMessage("SYSTEM", "note 8")
+            runBlocking { h.foldIfNeeded() }
+            assertEquals("earlier", h.getSummary())
+            val kept = h.getMessages().mapNotNull { it.content }.filter { "note" in it }
+            assertEquals(listOf("[SYSTEM]: note 7", "[SYSTEM]: note 8"), kept)
+        }
+    }
+
+    @Test
+    fun aSpentBudgetKeepsTheHistory() {
+        val h = History({ 2 }, AgentEvents()) { failing { LlmResponse(null, null, BudgetedLlmClient.PAUSED, null) } }
+        repeat(5) { h.addUserMessage("SYSTEM", "note $it") }
+        runBlocking { h.foldIfNeeded() }
+        assertEquals(5, h.getMessages().size)
     }
 }

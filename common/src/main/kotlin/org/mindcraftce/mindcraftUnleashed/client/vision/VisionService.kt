@@ -22,7 +22,7 @@ import org.mindcraftce.mindcraftUnleashed.core.llm.model.ImageAttachment
 import org.mindcraftce.mindcraftUnleashed.client.onMainThread
 import org.slf4j.LoggerFactory
 import java.util.Base64
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.min
@@ -53,7 +53,9 @@ class VisionService(private val agent: Agent) {
     private val seqCounter = AtomicLong(0)
     private val lastConsumedAt = AtomicLong(0)
     private val renderMutex = Mutex()
-    private val screenshotUnavailable = AtomicBoolean(false)
+    private val screenshotFailures = AtomicInteger(0)
+    // a headless client never gets one, a single failure can also be a stall or a disconnect
+    private val screenshotUnavailable get() = screenshotFailures.get() >= MAX_SCREENSHOT_FAILURES
     private var loopJob: Job? = null
     private val frameParts = FramePartsCache()
 
@@ -75,7 +77,7 @@ class VisionService(private val agent: Agent) {
 
     fun activeSource(): String = when {
         cfg.source == "raycast" -> "raycast"
-        screenshotUnavailable.get() -> "raycast"
+        screenshotUnavailable -> "raycast"
         cfg.source == "screenshot" -> "screenshot"
         else -> frameRef.get()?.source ?: "auto"
     }
@@ -89,7 +91,7 @@ class VisionService(private val agent: Agent) {
     }
 
     private fun usingRaycast(): Boolean =
-        cfg.source == "raycast" || (cfg.source == "auto" && screenshotUnavailable.get())
+        cfg.source == "raycast" || (cfg.source == "auto" && screenshotFailures.get() > 0)
 
     // callers share one render, do not call on main thread
     suspend fun captureNow(maxAgeMs: Long): VisionFrame? {
@@ -140,9 +142,10 @@ class VisionService(private val agent: Agent) {
         val started = System.currentTimeMillis()
         val (w, h) = dims()
 
-        if (cfg.source != "raycast" && !screenshotUnavailable.get()) {
+        if (cfg.source != "raycast" && !screenshotUnavailable) {
             val shot = runCatching { ScreenshotSource.capture(agent.client) }.getOrNull()
             if (shot != null) {
+                screenshotFailures.set(0)
                 val jpeg = FrameComposer.encodeJpeg(ScreenshotSource.scaleTo(shot, w, h), cfg.jpegQuality)
                 if (agent.config.training.capture) frameParts.put(jpeg, FrameParts("screenshot", null, emptyList()))
                 return publish(jpeg, w, h, started, "screenshot")
@@ -151,8 +154,9 @@ class VisionService(private val agent: Agent) {
                 logger.warn("vision: source=screenshot but the framebuffer capture produced nothing (headless?)")
                 return null
             }
-            screenshotUnavailable.set(true)
-            logger.info("vision: GL screenshot unavailable, falling back to the CPU raycaster for this session")
+            if (screenshotFailures.incrementAndGet() == MAX_SCREENSHOT_FAILURES) {
+                logger.info("vision: GL screenshot unavailable, falling back to the CPU raycaster for this session")
+            }
         }
 
         val built = onMainThread { buildScene() } ?: return null
@@ -284,6 +288,7 @@ class VisionService(private val agent: Agent) {
     }
 
     private companion object {
+        const val MAX_SCREENSHOT_FAILURES = 3
         const val MESH_RANGE = 32.0
         const val MESH_BUDGET_NANOS = 1_500_000L
     }
