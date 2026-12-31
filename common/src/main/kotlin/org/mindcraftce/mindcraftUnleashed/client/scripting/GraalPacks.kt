@@ -1,6 +1,7 @@
 package org.mindcraftce.mindcraftUnleashed.client.scripting
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
@@ -295,7 +296,8 @@ internal object GraalPacks {
         var finished = false
         try {
             return coroutineScope {
-                val watchdog = launch(Dispatchers.IO) {
+                // undispatched, so it is already waiting when the script starts and a cancel always reaches it
+                val watchdog = launch(Dispatchers.IO, CoroutineStart.UNDISPATCHED) {
                     try {
                         delay(timeoutMs)
                         timedOut = true

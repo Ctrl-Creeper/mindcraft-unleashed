@@ -1,6 +1,7 @@
 package org.mindcraftce.mindcraftUnleashed.client.scripting
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -34,15 +35,23 @@ internal object GraalScripts {
 
         val logs = CopyOnWriteArrayList<String>()
         var timedOut = false
+        var finished = false
         try {
             ScriptApi.bind(context, ScriptApi.Runtime(agent, logs, job = coroutineContext[Job]))
             context.getBindings("js").putMember("args", ProxyObject.fromMap(HashMap<String, Any?>(args.filterValues { it != null })))
 
             val value: Value? = withContext(Dispatchers.Default) {
-                val watchdog = launch(Dispatchers.IO) {
-                    delay(timeoutMs)
-                    timedOut = true
-                    try { context.interrupt(Duration.ofMillis(2000)) } catch (_: Throwable) {}
+                // undispatched, so it is already waiting when the script starts and a cancel always reaches it
+                val watchdog = launch(Dispatchers.IO, CoroutineStart.UNDISPATCHED) {
+                    try {
+                        delay(timeoutMs)
+                        timedOut = true
+                        try { context.interrupt(Duration.ofMillis(2000)) } catch (_: Throwable) {}
+                    } catch (e: CancellationException) {
+                        // the action was cancelled, eval doesn't notice that by itself
+                        if (!finished) try { context.close(true) } catch (_: Throwable) {}
+                        throw e
+                    }
                 }
                 try {
                     val prev = Thread.currentThread().contextClassLoader
@@ -53,6 +62,7 @@ internal object GraalScripts {
                         Thread.currentThread().contextClassLoader = prev
                     }
                 } finally {
+                    finished = true
                     watchdog.cancel()
                 }
             }

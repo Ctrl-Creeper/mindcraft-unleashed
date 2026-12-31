@@ -549,7 +549,8 @@ class Agent(
             packs.reload()
             knowledge.researchMissing()
         }
-        storage.loadIfExists()
+        // a rejoin keeps what is in memory, the file only has the state as of the disconnect
+        if (firstStart.get()) storage.loadIfExists()
         scope.launch { runCatching { gaps.reconcileOfflineFixes() } }
         driveEngine.reset()
         driveEngine.enabled = config.behavior.brainEnabled && config.behavior.effectiveAutonomousDrives

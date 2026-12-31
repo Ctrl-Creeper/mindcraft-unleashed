@@ -38,13 +38,14 @@ class WaterSafetyMode : Mode {
     }
 
     override suspend fun execute(agent: Agent) {
-        val player = agent.client.player ?: return
         val jump = agent.client.options.keyJump
         val afloat = StayAfloat()
         var held = false
         try {
             while (true) {
                 onMainThread {
+                    // not kept across ticks, a respawn or rejoin makes a new one and the old one stays "in water"
+                    val player = agent.client.player ?: return@onMainThread null
                     afloat.tick(player.isInWater, player.onGround(), agent.navigation.isPathing, System.currentTimeMillis())
                         ?.also {
                             jump.isDown = it

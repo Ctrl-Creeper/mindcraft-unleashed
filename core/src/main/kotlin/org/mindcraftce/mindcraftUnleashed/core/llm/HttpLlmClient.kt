@@ -2,7 +2,11 @@ package org.mindcraftce.mindcraftUnleashed.core.llm
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.serialization.json.JsonObject
 import org.mindcraftce.mindcraftUnleashed.core.config.LlmConfig
@@ -12,6 +16,9 @@ import org.mindcraftce.mindcraftUnleashed.core.llm.model.ToolSchema
 import org.mindcraftce.mindcraftUnleashed.core.llm.model.Usage
 import org.slf4j.LoggerFactory
 import java.io.BufferedReader
+import java.io.FilterInputStream
+import java.io.IOException
+import java.io.InputStream
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -104,9 +111,9 @@ abstract class HttpLlmClient(
         var refreshedAuth = false
         while (attempt <= maxRetries) {
             try {
-                val (status, errorText, response) = runInterruptible(Dispatchers.IO) {
+                val (status, errorText, response) = withIdleLimit { limit ->
                     val response = httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream())
-                    val reader = response.body().bufferedReader()
+                    val reader = limit.wrap(response.body()).bufferedReader()
                     when {
                         response.statusCode() !in 200..299 -> Triple(response.statusCode(), reader.use { it.readText() }, null)
                         stream -> Triple(200, null, parseStreamResponse(reader, timedOnToken))
@@ -127,6 +134,8 @@ abstract class HttpLlmClient(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                // the http client reports the interrupt of a cancelled read as an IOException
+                currentCoroutineContext().ensureActive()
                 if (attempt == maxRetries) {
                     logger.error("$providerName request failed after ${attempt + 1} attempts", e)
                     return LlmResponse.error(e.message)
@@ -137,6 +146,55 @@ abstract class HttpLlmClient(
             attempt++
         }
         error("unreachable")
+    }
+
+    // the request timeout ends at the response headers, a body that goes silent after them would block for good
+    private suspend fun <T> withIdleLimit(block: (limit: IdleLimit) -> T): T = coroutineScope {
+        val limit = IdleLimit(config.timeoutSeconds)
+        val watchdog = launch {
+            while (true) {
+                delay(250)
+                limit.check()
+            }
+        }
+        try {
+            runInterruptible(Dispatchers.IO) { block(limit) }
+        } finally {
+            watchdog.cancel()
+        }
+    }
+
+    // times only a read that is waiting, not what the caller does between reads
+    private class IdleLimit(private val seconds: Int) {
+        @Volatile private var body: InputStream? = null
+        private val waitingSince = AtomicLong()
+
+        fun check() {
+            val since = waitingSince.get()
+            if (since > 0 && System.nanoTime() / 1_000_000 - since > seconds * 1000L && waitingSince.compareAndSet(since, EXPIRED)) {
+                runCatching { body?.close() }
+            }
+        }
+
+        fun wrap(stream: InputStream): InputStream {
+            body = stream
+            return object : FilterInputStream(stream) {
+                override fun read(): Int = timed { super.read() }
+                override fun read(b: ByteArray, off: Int, len: Int): Int = timed { super.read(b, off, len) }
+            }
+        }
+
+        private inline fun timed(read: () -> Int): Int {
+            waitingSince.set(System.nanoTime() / 1_000_000)
+            val n = runCatching(read)
+            // closing the body can look like its normal end
+            if (waitingSince.getAndSet(0) == EXPIRED) throw IOException("no data for ${seconds}s")
+            return n.getOrThrow()
+        }
+
+        private companion object {
+            const val EXPIRED = -1L
+        }
     }
 
     private fun LlmResponse.measured(startedNs: Long, firstTokenNs: Long): LlmResponse = copy(usage = (usage ?: Usage()).copy(
